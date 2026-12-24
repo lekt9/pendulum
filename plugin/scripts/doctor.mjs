@@ -21,7 +21,7 @@ import { tarAsAgent, untarAsAgent } from "./lib/untar.mjs";
 import { preparePendulumHome, realRoots, runnerLaunch } from "./lib/claude-runner.mjs";
 import { CODEX_RUNNER_HOME, CONFINEMENT_PROBE, DECOY_LAUNCH, PROBE_MARKER, offListHost, resetCodexState } from "./lib/codex-runner.mjs";
 import { randomBytes } from "node:crypto";
-import { COLUMNS, actionsRefused, blockedByRelations, permissionRefused, collaboratorPermission, findProject, getRepo, ghLoginToken, jobLogRead, listRulesets, repoOf, rest, organizationVariableNames, repositoryVariables } from "./lib/github.mjs";
+import { COLUMNS, actionsRefused, blockedByRelations, permissionRefused, collaboratorPermission, findProject, getRepo, ghLoginToken, graphql, jobLogRead, listRulesets, repoOf, rest, organizationVariableNames, repositoryVariables } from "./lib/github.mjs";
 import { APP_ID_VARIABLE, GATE_SETTINGS, UNION_LOCAL_SETTINGS, localRoute, unionList, valueProblem, appIdVariable, PENDULUM_VERSION, validationRun, GUESS_MAX_HOURS, guessHoursMs, timeZoneName, localLimits, machineSettings, input, mask, logTo, readFlags, resolveInputs, workflowDriftLines, workflowSettings, appliedLayers, ignoredLines, layerLines, organizationVariablesLine, settingLayers, workflowHarness } from "./lib/inputs.mjs";
 import { machineZone } from "./lib/clock.mjs";
 import { RELEASE_TAG, REVIEW_LABEL, olderRelease, commandRefs, commandText, dependenciesRefused, parseMaintainer, protectedPaths, refusalReason, selfLogin, setupGuard, unprotectedFiles } from "./lib/logic.mjs";
@@ -1074,6 +1074,22 @@ export async function dependenciesCheck({ repo, token }) {
   return dependenciesVerdict(await blockedByRelations(repo, n, { token }).then(() => ({}), (error) => ({ error })));
 }
 
+/** A local worker is a job too. Only manual local preflight may consult a second view of the rules.
+ * GitHub's planFeatures reports CODEOWNERS enforcement unavailable on private Free repositories. Never infer
+ * an unprotected branch from that alone: require a complete, empty rules read, including inherited rules. */
+export function* manualRulesSteps({ local, autoMerge, env, repoData, error }) {
+  if (!local || env.GITHUB_ACTIONS || env.CI || env.PENDULUM_STAGE_SANDBOX || autoMerge !== false || repoData?.private !== true || !permissionRefused(error)) return false;
+  let body;
+  try {
+    body = JSON.parse(error.body);
+  } catch {
+    return false;
+  }
+  if (body?.status !== "403" || body.documentation_url !== "https://docs.github.com/rest/repos/rules#get-all-repository-rulesets" || body.errors) return false;
+  const facts = yield { read: "plan-and-rules" };
+  return facts?.planFeatures?.codeowners === false && facts.rulesets?.totalCount === 0 && facts.branchProtectionRules?.totalCount === 0 && facts.mergeQueue === null;
+}
+
 export async function githubChecks({ inputs, repo, token, ownToken = null, app, notice = false, env = process.env, job = !!env.GITHUB_ACTIONS, local = backend(env).name === "local", probeRerun = rerunProbeCheck, accounts = env.PENDULUM_ACCOUNTS }) {
   const out = [];
   // The workflow listing and files its checks share: each read once in this call (readOnce, #1021).
@@ -1130,10 +1146,24 @@ export async function githubChecks({ inputs, repo, token, ownToken = null, app, 
   const red = redLabels.length ? await openRedIssues(repo, redLabels, { token }).then((list) => ({ list }), (e) => ({ error: e.status ? `HTTP ${e.status}` : "unread" })) : { list: [] };
   out.push(redLabelsVerdict({ labels: redLabels, red: red.list, error: red.error }));
 
-  const rulesets = await listRulesets(repo, { token });
+  const rulesets = await listRulesets(repo, { token }).catch(async (error) => {
+    const manual = await drive(manualRulesSteps({ local, autoMerge: inputs.autoMerge, env, repoData, error }), async () => {
+      const data = await graphql(`query($owner: String!, $name: String!) {
+        repository(owner: $owner, name: $name) {
+          planFeatures { codeowners }
+          rulesets(first: 1, includeParents: true) { totalCount }
+          branchProtectionRules(first: 1) { totalCount }
+          mergeQueue { id }
+        }
+      }`, { owner: repo.owner, name: repo.name }, { token });
+      return data?.repository;
+    }).catch(() => false);
+    if (!manual) throw error;
+    return null;
+  });
   let queue = false;
   let checks = [];
-  for (const r of rulesets) {
+  for (const r of rulesets ?? []) {
     if (r.target !== "branch" || r.enforcement !== "active") continue;
     const full = await rest(`repos/${repo.full}/rulesets/${r.id}`, { token }).catch(() => null);
     const inc = full?.conditions?.ref_name?.include || [];
@@ -1143,18 +1173,23 @@ export async function githubChecks({ inputs, repo, token, ownToken = null, app, 
       if (rule.type === "required_status_checks") checks.push(...(rule.parameters?.required_status_checks || []).map((c) => c.context));
     }
   }
-  if (!queue) {
+  if (rulesets && !queue) {
     const bp = await rest(`repos/${repo.full}/branches/${encodeURIComponent(branch)}/protection`, { token }).catch(() => null);
     if (bp?.required_status_checks?.contexts?.length) checks.push(...bp.required_status_checks.contexts);
   }
   checks = [...new Set(checks)];
   // Without the queue a single Objective still merges once its required checks are green; what is lost is the integrated
   // re-run that catches a conflict after a sibling merges, so concurrent Objectives need it.
-  out.push(queue ? PASS("merge queue", `on for ${branch}`) : checks.length ? WARN("merge queue", `no merge_queue rule on ${branch}; required checks gate merges, but concurrent Objectives are not re-tested on the integrated head`, repoData.owner?.type === "User" ? "GitHub offers no merge queue on a repository a user owns; keep max_concurrent low, or move it to an organization" : "node scripts/setup.mjs --apply protection (or Settings > Rules)") : FAIL("merge queue", `no merge_queue rule on ${branch}`, "node scripts/setup.mjs --apply protection (or Settings > Rules)"));
+  const manualWarning = (name) => WARN(name, "private repository rules unavailable; auto_merge is off", "verify CI on the reviewed head before merging by hand");
+  if (!rulesets) out.push(manualWarning("merge queue"));
+  else out.push(queue ? PASS("merge queue", `on for ${branch}`) : checks.length ? WARN("merge queue", `no merge_queue rule on ${branch}; required checks gate merges, but concurrent Objectives are not re-tested on the integrated head`, repoData.owner?.type === "User" ? "GitHub offers no merge queue on a repository a user owns; keep max_concurrent low, or move it to an organization" : "node scripts/setup.mjs --apply protection (or Settings > Rules)") : FAIL("merge queue", `no merge_queue rule on ${branch}`, "node scripts/setup.mjs --apply protection (or Settings > Rules)"));
   // Only a merge queue drops PRs: without one, the dequeued run never fires and the policy is not read; nor on the local
   // route, whose workflow GitHub starts on no event (serve's own ticks watch the queue).
   if (queue && !localRoute(workflowValue(text, "PENDULUM_ROUTE"))) out.push(...approvalPolicyCheck(await rest(`repos/${repo.full}/actions/permissions/fork-pr-contributor-approval`, { token: inputs.githubToken || token }).catch((e) => ({ error: e.status || "error" }))));
-  out.push(checks.length ? PASS("required checks", checks.join(", ")) : FAIL("required checks", `none required on ${branch}`, "require the CI workflow's checks: setup --apply protection --ci-checks <names>"));
+  if (!rulesets) {
+    out.push(manualWarning("required checks"));
+    checks = inputs.ciChecks;
+  } else out.push(checks.length ? PASS("required checks", checks.join(", ")) : FAIL("required checks", `none required on ${branch}`, "require the CI workflow's checks: setup --apply protection --ci-checks <names>"));
   // The merge queue squashes with the repository's defaults: the branch's commit messages would land on the default
   // branch, where a closing keyword in one closes that issue. Pendulum's own merge sets its message itself.
   const squash = [repoData.squash_merge_commit_title, repoData.squash_merge_commit_message];
