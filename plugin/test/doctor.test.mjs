@@ -13,7 +13,34 @@ import { LFS_FETCH_WARN_BYTES, lfsFetchCheck } from "../scripts/doctor.mjs";
 import { log, logTo } from "../scripts/lib/inputs.mjs";
 import { inOrder, refusal, stepsOf } from "./fixtures/steps.mjs";
 
+import { manualRulesSteps } from "../scripts/doctor.mjs";
+import { answerError } from "../scripts/lib/github.mjs";
+
 const repo = { full: "o/r", owner: "o", name: "r" };
+
+test("only local manual preflight can confirm unavailable private rules independently", () => {
+  const body = { status: "403", documentation_url: "https://docs.github.com/rest/repos/rules#get-all-repository-rulesets" };
+  const error = answerError("GET rulesets", 403, new Headers(), JSON.stringify(body));
+  const context = { local: true, autoMerge: false, env: { PENDULUM_LOCAL: "1" }, repoData: { private: true }, error };
+  const read = manualRulesSteps(context);
+  assert.equal(read.next().done, false);
+  const facts = { planFeatures: { codeowners: false }, rulesets: { totalCount: 0 }, branchProtectionRules: { totalCount: 0 }, mergeQueue: null };
+  assert.equal(read.next(facts).value, true);
+  assert.equal(manualRulesSteps({ ...context, autoMerge: true }).next().value, false);
+  assert.equal(manualRulesSteps({ ...context, local: false }).next().value, false);
+  assert.equal(manualRulesSteps({ ...context, env: { GITHUB_ACTIONS: "true" } }).next().value, false);
+  assert.equal(manualRulesSteps({ ...context, env: { CI: "true" } }).next().value, false);
+  assert.equal(manualRulesSteps({ ...context, autoMerge: undefined }).next().value, false);
+  assert.equal(manualRulesSteps({ ...context, repoData: { private: false } }).next().value, false);
+  assert.equal(manualRulesSteps({ ...context, error: answerError("GET rulesets", 403, new Headers(), "{}") }).next().value, false);
+  assert.equal(manualRulesSteps({ ...context, error: { ...error, rateLimited: true } }).next().value, false);
+  const permissionDenied = manualRulesSteps(context);
+  permissionDenied.next();
+  assert.equal(permissionDenied.next({ ...facts, planFeatures: { codeowners: true } }).value, false);
+  const protectedRepo = manualRulesSteps(context);
+  protectedRepo.next();
+  assert.equal(protectedRepo.next({ ...facts, rulesets: { totalCount: 1 } }).value, false);
+});
 const wf = (pin) => `on: issues\njobs:\n  work:\n    steps:\n      - uses: clockgrove/pendulum@${pin}\n`;
 function clone(text) {
   const root = mkdtempSync(join(tmpdir(), "doctor-"));
